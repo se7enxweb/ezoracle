@@ -627,8 +627,30 @@ class eZOracleDB extends eZDBInterface
      * @param bool $useBinds bind the variables of bindVariable() (query() does)
      * @return resource|bool the executed statement, false on an error (reported)
      */
-    function executeStatement( $sql, $caller, $useBinds = true )
+    function executeStatement( $sql, $caller, $useBinds = true, $server = false )
     {
+        // A read-only standby (site.ini [DatabaseSettings] UseSlaveServer): a plain SELECT of an anonymous GET/HEAD
+        // request that has written nothing yet runs there while the standby is current; anything else, or a failure
+        // there, runs on the primary.
+        $this->LastStatementOnReplica = false;
+        if ( $this->UseSlaveServer )
+        {
+            $replicaSql = self::rewriteEmptyStringComparisons( $this->quoteReservedColumnNames( $sql ) );
+            $replica = $this->replicaConnectionFor( $replicaSql, $server );
+            if ( $replica )
+            {
+                $statement = $this->replicaExecute( $replica, $replicaSql, $useBinds );
+                if ( $statement )
+                {
+                    $this->LastStatementOnReplica = true;
+                    return $statement;
+                }
+            }
+            else
+            {
+                $this->notePrimaryStatement( $replicaSql );
+            }
+        }
         $this->keepAlive();
         if ( !$this->DBConnection )
         {
@@ -758,13 +780,27 @@ class eZOracleDB extends eZDBInterface
      */
     function initializeSession()
     {
+        // the session's own settings write nothing: they do not pin the request to the primary (UseSlaveServer)
+        $pinned = $this->ReplicaPinned;
+        $result = $this->query( $this->sessionSettingsStatement() );
+        $this->ReplicaPinned = $pinned;
+        return $result;
+    }
+
+    /**
+     * The ALTER SESSION of initializeSession(), also run on the read-only standby's session, so both answer alike.
+     *
+     * @return string
+     */
+    function sessionSettingsStatement()
+    {
         $settings = array( "NLS_NUMERIC_CHARACTERS='. '", 'NLS_LENGTH_SEMANTICS=CHAR', 'CURSOR_SHARING=' . $this->CursorSharing );
         if ( $this->CaseInsensitive )
         {
             $settings[] = 'NLS_COMP=LINGUISTIC';
             $settings[] = 'NLS_SORT=' . $this->CaseInsensitiveSort;
         }
-        return $this->query( 'ALTER SESSION SET ' . implode( ' ', $settings ) );
+        return 'ALTER SESSION SET ' . implode( ' ', $settings );
     }
 
     function databaseName()
@@ -940,7 +976,7 @@ class eZOracleDB extends eZDBInterface
 
         // $this->Mode commits every statement outside a transaction; the parent
         // class counts nested transactions (see beginQuery())
-        $statement = $this->executeStatement( $sql, 'query()' );
+        $statement = $this->executeStatement( $sql, 'query()', true, $server );
         if ( $statement )
         {
             oci_free_statement( $statement );
@@ -1072,7 +1108,7 @@ class eZOracleDB extends eZDBInterface
         $this->ErrorMessage = false;
         $this->ErrorNumber = false;
         // bind variables are query()'s: a pending one is left for it
-        $statement = $this->executeStatement( $sql, 'arrayQuery()', false );
+        $statement = $this->executeStatement( $sql, 'arrayQuery()', false, $server );
         if ( !$statement )
         {
             eZDebug::accumulatorStop( 'oracle_query' );
@@ -1196,6 +1232,22 @@ class eZOracleDB extends eZDBInterface
         $fetchError = oci_error( $statement );
         if ( $rowCount === false || ( is_array( $fetchError ) && $fetchError['code'] ) )
         {
+            // The rows came from the read-only standby: it is not used again in this request, and the statement
+            // runs once more, on the primary (ORA-03172 of STANDBY_MAX_DATA_DELAY can come here too).
+            if ( $this->LastStatementOnReplica && !$this->FetchRetrying )
+            {
+                @oci_free_statement( $statement );
+                $this->replicaFailed( is_array( $fetchError ) ? $fetchError : array( 'code' => -1, 'message' => 'oci_fetch_all() failed' ) );
+                $this->FetchRetrying = true;
+                try
+                {
+                    return $this->arrayQuery( $callerSql, $params, $server );
+                }
+                finally
+                {
+                    $this->FetchRetrying = false;
+                }
+            }
             // The connection was lost while the rows came (ORA-03113, ORA-03135 ...): a read outside a transaction
             // is run again once on a new connection, as executeStatement() does for one lost before it ran. No row
             // was handed out yet, so nothing is seen twice.
@@ -1347,6 +1399,11 @@ class eZOracleDB extends eZDBInterface
      */
     function beginQuery()
     {
+        // a transaction pins the rest of the request to the primary (UseSlaveServer), as BEGIN does on the others
+        if ( $this->UseSlaveServer )
+        {
+            $this->ReplicaPinned = true;
+        }
         $this->Mode = OCI_DEFAULT;
         if ( $this->OutputSQL )
         {
@@ -2050,6 +2107,13 @@ class eZOracleDB extends eZDBInterface
 
     function close()
     {
+        if ( $this->ReplicaConnection )
+        {
+            @oci_close( $this->ReplicaConnection );
+        }
+        $this->ReplicaConnection = false;
+        $this->ReplicaState = null;
+        $this->ReplicaPinned = false;
         if ( $this->DBConnection !== false )
         {
             oci_close( $this->DBConnection );
@@ -2282,7 +2346,387 @@ class eZOracleDB extends eZDBInterface
         return strlen( $string );
     }
 
+    /*
+     * The read-only standby (site.ini [DatabaseSettings] UseSlaveServer, SlaveServerArray[] for its connect string,
+     * SlaverServerUser[], SlaverServerPassword[]; Active Data Guard or any read-only copy). The rule is the kernel's
+     * (Exponential 6.0.15, eZPostgreSQLDB and eZMySQLiDB): a statement runs there only when it is a plain SELECT, no
+     * transaction is open, nothing was written earlier in the request, the request is an anonymous GET or HEAD web
+     * request, and the standby is current; any error there runs the statement on the primary. The methods the kernel
+     * 6.0.15 has in eZDBInterface are declared here too, with the same signatures, so the driver works on older
+     * kernels as well.
+     */
+
+    /**
+     * Whether a statement may run on the standby: a plain SELECT that writes nothing and locks nothing. Not WITH
+     * (conservative), not FOR UPDATE, no sequence (NEXTVAL, CURRVAL: the primary's session), no SELECT ... INTO, no
+     * DBMS_* or UTL_* package (DBMS_LOCK, DBMS_PIPE, DBMS_ALERT ... act on the primary). The test is on the text, so
+     * a literal that only contains such a word goes to the primary as well: a round trip, never correctness.
+     *
+     * @param string $sql
+     * @return bool
+     */
+    public static function isReplicaReadable( $sql )
+    {
+        $sql = ltrim( (string)$sql, " \t\r\n(" );
+        if ( strncasecmp( $sql, 'select', 6 ) !== 0 || !preg_match( '/^select\b/i', $sql ) )
+            return false;
+        return !preg_match( '/\.\s*(?:nextval|currval)\b|\bfor\s+update\b|\binto\b|\b(?:sys\s*\.\s*)?(?:dbms|utl)_\w+'
+                          . '|\bsys_guid\s*\(/i', $sql );
+    }
+
+    /**
+     * Whether this request may read from the standby at all: a web request (never cronjobs and scripts), GET or HEAD,
+     * of a visitor who is not signed in (no is_logged_in cookie). As eZDBInterface::requestMayReadReplica() (6.0.15).
+     *
+     * @param array $server $_SERVER
+     * @param array $cookies $_COOKIE
+     * @param bool $isWebProcess
+     * @return bool
+     */
+    public static function requestMayReadReplica( array $server, array $cookies, $isWebProcess )
+    {
+        if ( !$isWebProcess )
+            return false;
+        $method = isset( $server['REQUEST_METHOD'] ) ? strtoupper( (string)$server['REQUEST_METHOD'] ) : '';
+        if ( $method !== 'GET' && $method !== 'HEAD' )
+            return false;
+        return empty( $cookies['is_logged_in'] );
+    }
+
+    /**
+     * Whether this process answers web requests (PHP-FPM, Apache, a Velocity worker).
+     *
+     * @return bool
+     */
+    protected static function isReplicaWebProcess()
+    {
+        return PHP_SAPI !== 'cli' || defined( 'QBIX_WEBSERVER' ) || isset( $_SERVER['QBIX_WORKER'] )
+               || isset( $_SERVER['VELOCITY'] ) || class_exists( 'Q_WebServer', false );
+    }
+
+    /**
+     * A statement that runs on the primary and is not a standby-readable SELECT pins the rest of the request there.
+     *
+     * @param string $sql
+     */
+    protected function notePrimaryStatement( $sql )
+    {
+        if ( $this->UseSlaveServer && !$this->ReplicaPinned && !static::isReplicaReadable( $sql ) )
+            $this->ReplicaPinned = true;
+    }
+
+    /**
+     * A standby setting of site.ini [DatabaseSettings]: SlaveServerStatusCheck, SlaveServerMaxLag, SlaveServerCatchUp.
+     *
+     * @param string $name
+     * @param mixed $default
+     * @return mixed
+     */
+    protected function replicaSetting( $name, $default )
+    {
+        if ( !array_key_exists( $name, $this->ReplicaSettings ) )
+        {
+            $value = $default;
+            if ( class_exists( 'eZINI' ) )
+            {
+                $ini = eZINI::instance();
+                if ( $ini->hasVariable( 'DatabaseSettings', $name ) && trim( (string)$ini->variable( 'DatabaseSettings', $name ) ) !== '' )
+                    $value = $ini->variable( 'DatabaseSettings', $name );
+            }
+            $this->ReplicaSettings[$name] = $value;
+        }
+        return $this->ReplicaSettings[$name];
+    }
+
+    /**
+     * Starts a request afresh (the kernel's reset hook, also in a persistent Velocity worker): the decision and the
+     * pin are forgotten, an open standby connection is kept.
+     */
+    public function resetReplicaState()
+    {
+        $this->ReplicaState = null;
+        $this->ReplicaPinned = false;
+    }
+
+    /**
+     * What v$database and v$dataguard_stats say: whether the standby may be read. PRIMARY: the server is no standby
+     * (a primary, or a stand-in such as a read-only user of the primary) and is read as it is. PHYSICAL STANDBY: only
+     * while it is open READ ONLY WITH APPLY and its apply lag is known and at most $maxLag seconds. Any other role or
+     * mode (MOUNTED, SNAPSHOT STANDBY, LOGICAL STANDBY): no. $database false: v$database could not be read (no
+     * SELECT on v_$database); $lag false: v$dataguard_stats could not be read.
+     *
+     * @param array|false $database row with DATABASE_ROLE, OPEN_MODE
+     * @param array|false|null $lag row with VALUE (an interval '+DD HH:MI:SS'), null when not asked
+     * @param int $maxLag seconds
+     * @return array( bool $usable, string $reason, bool $isStandby )
+     */
+    public static function replicaStatusVerdict( $database, $lag, $maxLag )
+    {
+        if ( !is_array( $database ) || !isset( $database['DATABASE_ROLE'] ) )
+            return array( false, 'v$database could not be read (GRANT SELECT ON v_$database, or set SlaveServerStatusCheck=disabled)', false );
+        $role = strtoupper( trim( (string)$database['DATABASE_ROLE'] ) );
+        $mode = strtoupper( trim( isset( $database['OPEN_MODE'] ) ? (string)$database['OPEN_MODE'] : '' ) );
+        if ( $role === 'PRIMARY' )
+            return array( true, 'primary', false );
+        if ( $role !== 'PHYSICAL STANDBY' )
+            return array( false, "the database role is {$role}", false );
+        if ( $mode !== 'READ ONLY WITH APPLY' )
+            return array( false, "the standby is {$mode}, not READ ONLY WITH APPLY", true );
+        if ( !is_array( $lag ) )
+            return array( false, 'v$dataguard_stats could not be read (GRANT SELECT ON v_$dataguard_stats)', true );
+        $seconds = self::intervalSeconds( isset( $lag['VALUE'] ) ? $lag['VALUE'] : null );
+        if ( $seconds === null )
+            return array( false, 'the standby does not know its apply lag', true );
+        if ( $seconds > (int)$maxLag )
+            return array( false, "the standby is {$seconds} s behind (SlaveServerMaxLag {$maxLag})", true );
+        return array( true, "standby, {$seconds} s behind", true );
+    }
+
+    /**
+     * Seconds of a v$dataguard_stats interval ('+00 00:00:05', '+01 02:03:04.5'), null for none.
+     *
+     * @param string|null $value
+     * @return int|null
+     */
+    public static function intervalSeconds( $value )
+    {
+        if ( $value === null || !preg_match( '/^\s*\+?(\d+)\s+(\d+):(\d+):(\d+)(?:\.\d+)?\s*$/', (string)$value, $m ) )
+            return null;
+        return (int)$m[1] * 86400 + (int)$m[2] * 3600 + (int)$m[3] * 60 + (int)$m[4];
+    }
+
+    /**
+     * The standby connection for this statement, or false for the primary. The first statement of a request that
+     * may use the standby decides for the whole request.
+     *
+     * @param string $sql
+     * @param int|bool $server eZDBInterface::SERVER_MASTER forces the primary
+     * @return resource|false
+     */
+    protected function replicaConnectionFor( $sql, $server )
+    {
+        if ( !$this->UseSlaveServer || $this->ReplicaPinned || $this->ReplicaState === 'off'
+             || $this->TransactionCounter > 0 || $server === eZDBInterface::SERVER_MASTER
+             || !static::isReplicaReadable( $sql ) )
+            return false;
+        if ( $this->ReplicaState === null )
+        {
+            $this->ReplicaState = 'off';
+            if ( !$this->SlaveServer || !self::requestMayReadReplica( $_SERVER, $_COOKIE, self::isReplicaWebProcess() ) )
+                return false;
+            if ( !$this->ReplicaConnection )
+                $this->ReplicaConnection = $this->connectReplica();
+            if ( !$this->ReplicaConnection )
+                return false;
+            if ( !$this->replicaIsCurrent() )
+                return false;
+            $this->ReplicaState = 'on';
+        }
+        return $this->ReplicaConnection;
+    }
+
+    /**
+     * Whether the open standby may be read now: v$database / v$dataguard_stats (SlaveServerStatusCheck,
+     * SlaveServerMaxLag), and on a physical standby STANDBY_MAX_DATA_DELAY (SlaveServerCatchUp), so Oracle itself
+     * refuses a read that would be older than that (ORA-03172), which then runs on the primary.
+     *
+     * @return bool
+     */
+    protected function replicaIsCurrent()
+    {
+        $maxLag = max( 0, (int)$this->replicaSetting( 'SlaveServerMaxLag', 0 ) );
+        $checked = $this->replicaSetting( 'SlaveServerStatusCheck', 'enabled' ) !== 'disabled';
+        $isStandby = false;
+        if ( $checked )
+        {
+            $database = $this->replicaRawRow( 'SELECT database_role, open_mode FROM v$database', $error );
+            if ( $database === false && $this->isReconnectError( $error['code'] ) )
+                return $this->dropReplica( 'the standby connection broke' );
+            $lag = null;
+            if ( is_array( $database ) && isset( $database['DATABASE_ROLE'] ) && strtoupper( trim( $database['DATABASE_ROLE'] ) ) === 'PHYSICAL STANDBY' )
+                $lag = $this->replicaRawRow( "SELECT value FROM v\$dataguard_stats WHERE name = 'apply lag'", $error );
+            list( $usable, $reason, $isStandby ) = self::replicaStatusVerdict( $database, $lag, $maxLag );
+            if ( !$usable )
+            {
+                eZDebug::writeWarning( "The read-only standby {$this->SlaveServer} is not read: {$reason}; reading from the primary", __METHOD__ );
+                return false;
+            }
+        }
+        if ( $this->replicaSetting( 'SlaveServerCatchUp', 'enabled' ) !== 'disabled' && ( $isStandby || !$checked ) )
+        {
+            $ok = $this->replicaRawRow( 'ALTER SESSION SET STANDBY_MAX_DATA_DELAY = ' . $maxLag, $error ) !== false;
+            if ( !$ok && $checked )
+            {
+                eZDebug::writeWarning( "The read-only standby {$this->SlaveServer} refused STANDBY_MAX_DATA_DELAY = {$maxLag}" .
+                                       ( is_array( $error ) ? ' (ORA-' . $error['code'] . ')' : '' ) . '; reading from the primary', __METHOD__ );
+                return false;
+            }
+        }
+        return true;
+    }
+
+    /**
+     * Opens the standby connection: once, no retries, the primary's character set and session settings. Never the
+     * primary's cached or persistent connection: oci_new_connect(), or oci_pconnect() only for another user or
+     * connect string.
+     *
+     * @return resource|false
+     */
+    protected function connectReplica()
+    {
+        $oraCharset = $this->oracleCharset( $this->Charset );
+        if ( $oraCharset === null )
+            $oraCharset = 'AL32UTF8';
+        $sameAsPrimary = (string)$this->SlaveUser === (string)$this->User && (string)$this->SlaveServer === (string)$this->connectString();
+        $function = ( $this->Persistent && !$sameAsPrimary ) ? 'oci_pconnect' : 'oci_new_connect';
+        $connection = false;
+        $oldHandling = eZDebug::setHandleType( eZDebug::HANDLE_EXCEPTION );
+        try
+        {
+            $connection = @$function( (string)$this->SlaveUser, (string)$this->SlavePassword, (string)$this->SlaveServer, $oraCharset );
+        }
+        catch ( Throwable $e )
+        {
+            $connection = false;
+        }
+        eZDebug::setHandleType( $oldHandling );
+        if ( !$connection )
+        {
+            eZDebug::writeWarning( "No read-only standby at {$this->SlaveServer}, reading from the primary", __METHOD__ );
+            return false;
+        }
+        if ( $this->CallTimeout > 0 && function_exists( 'oci_set_call_timeout' ) )
+            oci_set_call_timeout( $connection, $this->CallTimeout );
+        $this->ReplicaConnection = $connection;
+        if ( $this->replicaRawRow( $this->sessionSettingsStatement(), $error ) === false )
+        {
+            eZDebug::writeWarning( 'The read-only standby refused the session settings, reading from the primary', __METHOD__ );
+            $this->dropReplica( 'session settings refused' );
+            return false;
+        }
+        return $connection;
+    }
+
+    /**
+     * Runs a statement on the standby. On a failure the standby is not used again in this request and false is
+     * returned, so the caller runs it on the primary.
+     *
+     * @param resource $replica
+     * @param string $sql
+     * @param bool $useBinds
+     * @return resource|false
+     */
+    protected function replicaExecute( $replica, $sql, $useBinds )
+    {
+        $statement = @oci_parse( $replica, $sql );
+        if ( !$statement )
+        {
+            $this->replicaFailed( oci_error( $replica ) );
+            return false;
+        }
+        foreach ( $useBinds ? $this->BindVariableArray : array() as $key => $bindVar )
+        {
+            oci_bind_by_name( $statement, $bindVar['dbname'], $this->BindVariableArray[$key]['value'], -1 );
+        }
+        if ( $this->Prefetch > 0 )
+            oci_set_prefetch( $statement, $this->Prefetch );
+        if ( function_exists( 'oci_set_prefetch_lob' ) )
+            @oci_set_prefetch_lob( $statement, $this->lobPrefetchSize() );
+        ++$this->StatementCount;
+        if ( @oci_execute( $statement, OCI_COMMIT_ON_SUCCESS ) )
+        {
+            ++$this->ReplicaStatementCount;
+            return $statement;
+        }
+        $error = oci_error( $statement );
+        @oci_free_statement( $statement );
+        $this->replicaFailed( $error );
+        return false;
+    }
+
+    /**
+     * A statement failed on the standby: not used again in this request; its connection is dropped when it broke.
+     *
+     * @param array|false $error oci_error()
+     */
+    protected function replicaFailed( $error )
+    {
+        $this->ReplicaState = 'off';
+        $code = is_array( $error ) ? (int)$error['code'] : -1;
+        eZDebug::writeWarning( 'A statement failed on the read-only standby and runs on the primary: ORA-' . $code .
+                               ( is_array( $error ) ? ' ' . $error['message'] : '' ), __METHOD__ );
+        if ( $this->isReconnectError( $code ) )
+            $this->dropReplica( 'the standby connection broke' );
+    }
+
+    /**
+     * The first row of a statement on the standby (upper-case keys): an empty array for no row, false on an error
+     * ($error is oci_error()'s array then).
+     *
+     * @param string $sql
+     * @param array|false $error
+     * @return array|false
+     */
+    protected function replicaRawRow( $sql, &$error )
+    {
+        $error = array( 'code' => 0, 'message' => '' );
+        $statement = @oci_parse( $this->ReplicaConnection, $sql );
+        if ( !$statement )
+        {
+            $error = oci_error( $this->ReplicaConnection ) ?: array( 'code' => -1, 'message' => 'oci_parse() failed' );
+            return false;
+        }
+        if ( !@oci_execute( $statement, OCI_COMMIT_ON_SUCCESS ) )
+        {
+            $error = oci_error( $statement ) ?: array( 'code' => -1, 'message' => 'oci_execute() failed' );
+            @oci_free_statement( $statement );
+            return false;
+        }
+        $row = array();
+        if ( preg_match( '/^\s*select\b/i', $sql ) )
+        {
+            $row = @oci_fetch_array( $statement, OCI_ASSOC + OCI_RETURN_NULLS );
+            $row = is_array( $row ) ? $row : array();
+        }
+        @oci_free_statement( $statement );
+        return $row;
+    }
+
+    /**
+     * Closes the standby connection for the rest of this request.
+     *
+     * @param string $reason
+     * @return bool false
+     */
+    protected function dropReplica( $reason )
+    {
+        if ( $this->ReplicaConnection )
+            @oci_close( $this->ReplicaConnection );
+        $this->ReplicaConnection = false;
+        $this->ReplicaState = 'off';
+        eZDebug::writeNotice( "Read-only standby {$this->SlaveServer}: {$reason}, reading from the primary", __METHOD__ );
+        return false;
+    }
+
+    /**
+     * Resets the standby state of the current database when it is Oracle; on Exponential 6.0.15 and later the
+     * kernel's reset hook (eZDBInterface::resetReplicaRequest()) does it for every driver.
+     */
+    public static function resetRequest()
+    {
+        if ( isset( $GLOBALS['eZDBGlobalInstance'] ) && $GLOBALS['eZDBGlobalInstance'] instanceof eZOracleDB )
+            $GLOBALS['eZDBGlobalInstance']->resetReplicaState();
+    }
+
     /// \privatesection
+    /// the read-only standby (UseSlaveServer): its connection, this request's decision (null, 'on', 'off'), the pin
+    /// to the primary after a write, the settings read, whether the last statement ran there, statements run there
+    public $ReplicaConnection = false;
+    public $ReplicaState = null;
+    public $ReplicaPinned = false;
+    public $ReplicaSettings = array();
+    public $LastStatementOnReplica = false;
+    public $ReplicaStatementCount = 0;
     /// Database connection
     var $DBConnection;
     var $Mode;

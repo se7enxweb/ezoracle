@@ -508,6 +508,50 @@ ClientInfo=pid %pid%
                                the debug output's accumulators (with
                                DebugOutput=enabled)
 
+7. Read-only standby (site.ini [DatabaseSettings])
+   -----------------------------------------------
+
+   Reads of anonymous visitors can go to a read-only standby (Active Data
+   Guard, or any read-only copy), with the rule the Exponential 6.0.15 kernel
+   uses for PostgreSQL and MySQL/MariaDB:
+
+   UseSlaveServer=enabled
+   SlaveServerArray[]=standby.example.com:1521/EXPPRD_RO   (connect string, as Database)
+   SlaveServerPort[]=
+   SlaverServerUser[]=<user>
+   SlaverServerPassword[]=<password>
+   SlaverServerDatabase[]=
+   SlaveServerStatusCheck=enabled  (default) check v$database / v$dataguard_stats;
+                                   disabled: trust the standby without checking
+   SlaveServerMaxLag=0             (default) the most seconds of apply lag
+   SlaveServerCatchUp=enabled      (default) ALTER SESSION SET
+                                   STANDBY_MAX_DATA_DELAY=<SlaveServerMaxLag> on a
+                                   physical standby, so Oracle refuses an older read
+
+   A statement runs on the standby only when it is a plain SELECT (no WITH, FOR
+   UPDATE, sequence, INTO, DBMS_* or UTL_* call), no transaction is open,
+   nothing was written earlier in the request (the first write or transaction
+   pins the rest of the request to the primary), and the request is an
+   anonymous GET or HEAD web request: cronjobs, scripts, POST and signed-in
+   users always use the primary. The first such statement of a request
+   decides: the standby is read when v$database says PRIMARY (a read-only user
+   of the primary standing in), or PHYSICAL STANDBY open READ ONLY WITH APPLY
+   with an apply lag (v$dataguard_stats) of at most SlaveServerMaxLag. Any
+   error there (no connection, ORA-03172 from STANDBY_MAX_DATA_DELAY, a fetch
+   error) runs the statement on the primary, without an error to the caller,
+   and the standby is not used again in the request. Its session gets the same
+   NLS and CURSOR_SHARING settings as the primary's.
+
+   The standby user needs:
+     GRANT SELECT ON sys.v_$database TO <user>;
+     GRANT SELECT ON sys.v_$dataguard_stats TO <user>;
+   (without them the standby is not read, unless SlaveServerStatusCheck=disabled).
+   STANDBY_MAX_DATA_DELAY=0 needs SYNC redo transport to the standby (Oracle
+   19c and later); with ASYNC transport set SlaveServerMaxLag above 0 or every
+   read falls back to the primary. A standby user that is not the schema owner
+   needs SELECT on the tables and synonyms for them (or the schema owner's own
+   login on the standby).
+
 Console commands
 ================
 
