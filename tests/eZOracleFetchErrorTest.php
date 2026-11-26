@@ -25,7 +25,7 @@
  *   php -n -d extension=dom -d extension=mbstring -d extension=xmlwriter vendor/bin/phpunit --no-configuration \
  *       --bootstrap vendor/autoload.php extension/ezoracle/tests/eZOracleFetchErrorTest.php
  *
- * @copyright Copyright (C) 1998 - 2026 Exponential Foundation and 7x. All rights reserved.
+ * @copyright Copyright (C) 1998 - 2026 Exponential Foundation and 7x; All rights reserved.
  * @license For full copyright and license information view LICENSE file distributed with this source code.
  */
 
