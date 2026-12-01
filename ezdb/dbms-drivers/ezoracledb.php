@@ -445,7 +445,7 @@ class eZOracleDB extends eZDBInterface
      * Binds the values bindLongLiterals() took out of a statement, each as a temporary CLOB: a CLOB is
      * taken wherever the literal was (a VALUES list, SET, a function argument, PL/SQL), at any length,
      * where a string bind longer than 4000 bytes is a LONG, which Oracle takes in fewer places.
-     * The CLOBs are kept until the next statement or close(), as a statement's rows are fetched later.
+     * The CLOBs are kept until the next statement or close(), as a statement's rows are fetched after it.
      *
      * @param resource $connection
      * @param resource $statement
@@ -810,7 +810,12 @@ class eZOracleDB extends eZDBInterface
         // request that has written nothing yet runs there while the standby is current; anything else, or a failure
         // there, runs on the primary.
         $this->LastStatementOnReplica = false;
-        // literals longer than Oracle takes (ORA-01704) are bound as CLOBs; any other statement is unchanged
+        // literals longer than Oracle takes (ORA-01704) are bound as CLOBs; any other statement is unchanged.
+        // The CLOBs of the statement before are freed (its rows have been read: arrayQuery() reads them all).
+        if ( $this->LiteralLobs )
+        {
+            $this->freeLiteralLobs();
+        }
         list( $sql, $longLiterals ) = self::bindLongLiterals( $sql );
         if ( $this->UseSlaveServer )
         {
