@@ -314,6 +314,182 @@ class eZOracleDB extends eZDBInterface
     }
 
     /**
+     * The string literals of $sql that Oracle refuses as literals, taken out as bind variables.
+     *
+     * Oracle takes a string literal of at most 4000 bytes (ORA-01704 "string literal too long"), but the SQL
+     * written for every database puts the value of a column in the statement as a literal: eZPersistentObject
+     * binds only fields of datatype 'text', and an extension's own SQL binds nothing. A value stored in a CLOB
+     * (an edition's output XML, a package's or a content field's text) that is longer than that could not be
+     * saved. Each literal whose value is longer than $maxBytes bytes is replaced by a placeholder (:ezlit0,
+     * :ezlit1 ...), and its value (the '' of the SQL undone) is returned under that name, for the caller to
+     * bind as a CLOB. An N'...' literal is replaced with its prefix.
+     *
+     * Every other literal, the quoted identifiers ("..."), the comments (-- and /* * /) and Oracle's
+     * q'[...]' literals are left as they are, so a statement without a long literal is returned unchanged.
+     * A statement with a literal that is not closed is returned unchanged, for Oracle to report.
+     *
+     * @param string $sql
+     * @param int $maxBytes the longest literal value kept in the SQL
+     * @param string $prefix the name of the placeholders, followed by their number
+     * @return array array( string $sql, array $values ): $values maps a placeholder name (without ':') to its value
+     */
+    static function bindLongLiterals( $sql, $maxBytes = self::MAX_LITERAL_BYTES, $prefix = 'ezlit' )
+    {
+        $sql = (string)$sql;
+        $length = strlen( $sql );
+        // the quick test, for nearly every statement: no literal can be longer than the statement
+        if ( $length <= $maxBytes + 2 )
+        {
+            return array( $sql, array() );
+        }
+        $isIdentifierByte = function ( $position ) use ( $sql )
+        {
+            return $position >= 0 && preg_match( '/[A-Za-z0-9_$#]/', $sql[$position] ) === 1;
+        };
+        $values = array();
+        $out = '';
+        $copied = 0;
+        $i = 0;
+        while ( $i < $length )
+        {
+            $i += strcspn( $sql, "'\"-/", $i );
+            if ( $i >= $length )
+            {
+                break;
+            }
+            $c = $sql[$i];
+            $next = $i + 1 < $length ? $sql[$i + 1] : '';
+            if ( $c === '-' || $c === '/' )
+            {
+                if ( $c === '-' && $next === '-' )
+                {
+                    $end = strpos( $sql, "\n", $i + 2 );
+                    $i = $end === false ? $length : $end + 1;
+                }
+                else if ( $c === '/' && $next === '*' )
+                {
+                    $end = strpos( $sql, '*/', $i + 2 );
+                    $i = $end === false ? $length : $end + 2;
+                }
+                else
+                {
+                    ++$i;
+                }
+                continue;
+            }
+            if ( $c === '"' )
+            {
+                $end = strpos( $sql, '"', $i + 1 );
+                $i = $end === false ? $length : $end + 1;
+                continue;
+            }
+            // q'X...X' (also nq'...'): ends with the closing delimiter and a quote, never rewritten
+            if ( $i > 0 && ( $sql[$i - 1] === 'q' || $sql[$i - 1] === 'Q' ) &&
+                 ( !$isIdentifierByte( $i - 2 ) || ( ( $sql[$i - 2] === 'n' || $sql[$i - 2] === 'N' ) && !$isIdentifierByte( $i - 3 ) ) ) &&
+                 $next !== '' )
+            {
+                $pairs = array( '[' => ']', '{' => '}', '<' => '>', '(' => ')' );
+                $close = ( isset( $pairs[$next] ) ? $pairs[$next] : $next ) . "'";
+                $end = strpos( $sql, $close, $i + 2 );
+                if ( $end === false )
+                {
+                    return array( $sql, array() );
+                }
+                $i = $end + 2;
+                continue;
+            }
+            // a '...' literal, '' inside it is a quote
+            $j = $i + 1;
+            while ( true )
+            {
+                $j = strpos( $sql, "'", $j );
+                if ( $j === false )
+                {
+                    return array( $sql, array() );
+                }
+                if ( $j + 1 < $length && $sql[$j + 1] === "'" )
+                {
+                    $j += 2;
+                    continue;
+                }
+                break;
+            }
+            $raw = substr( $sql, $i + 1, $j - $i - 1 );
+            // the value is never longer than its literal: short literals are not looked at further
+            if ( strlen( $raw ) > $maxBytes )
+            {
+                $value = str_replace( "''", "'", $raw );
+                if ( strlen( $value ) > $maxBytes )
+                {
+                    $start = $i;
+                    if ( $i > 0 && ( $sql[$i - 1] === 'n' || $sql[$i - 1] === 'N' ) && !$isIdentifierByte( $i - 2 ) )
+                    {
+                        $start = $i - 1;
+                    }
+                    $name = $prefix . count( $values );
+                    $values[$name] = $value;
+                    $out .= substr( $sql, $copied, $start - $copied ) . ':' . $name;
+                    $copied = $j + 1;
+                }
+            }
+            $i = $j + 1;
+        }
+        if ( !$values )
+        {
+            return array( $sql, array() );
+        }
+        return array( $out . substr( $sql, $copied ), $values );
+    }
+
+    /**
+     * Binds the values bindLongLiterals() took out of a statement, each as a temporary CLOB: a CLOB is
+     * taken wherever the literal was (a VALUES list, SET, a function argument, PL/SQL), at any length,
+     * where a string bind longer than 4000 bytes is a LONG, which Oracle takes in fewer places.
+     * The CLOBs are kept until the next statement or close(), as a statement's rows are fetched later.
+     *
+     * @param resource $connection
+     * @param resource $statement
+     * @param array $values bindLongLiterals()'s $values
+     * @return bool false when a CLOB could not be made or bound (the error is set)
+     */
+    protected function bindLiteralLobs( $connection, $statement, array $values )
+    {
+        $this->freeLiteralLobs();
+        foreach ( $values as $name => $value )
+        {
+            $lob = oci_new_descriptor( $connection, OCI_D_LOB );
+            if ( !$lob || !$lob->writeTemporary( $value, OCI_TEMP_CLOB ) )
+            {
+                if ( $lob )
+                {
+                    $lob->free();
+                }
+                $this->setError( $connection, 'bindLiteralLobs()' );
+                return false;
+            }
+            $this->LiteralLobs[$name] = $lob;
+            if ( !oci_bind_by_name( $statement, ':' . $name, $this->LiteralLobs[$name], -1, OCI_B_CLOB ) )
+            {
+                $this->setError( $statement, 'bindLiteralLobs()' );
+                return false;
+            }
+        }
+        return true;
+    }
+
+    /**
+     * Frees the temporary CLOBs of bindLiteralLobs().
+     */
+    protected function freeLiteralLobs()
+    {
+        foreach ( $this->LiteralLobs as $lob )
+        {
+            @$lob->free();
+        }
+        $this->LiteralLobs = array();
+    }
+
+    /**
      * The LOB prefetch size every query gets: ezoracle.ini [PerformanceSettings]
      * LobPrefetch, or php.ini oci8.prefetch_lob_size when that is 0, capped at
      * LOB_PREFETCH_MAX. A larger setting is reported once per process.
@@ -624,7 +800,8 @@ class eZOracleDB extends eZDBInterface
      *
      * @param string $sql
      * @param string $caller 'query()' or 'arrayQuery()', for the error report
-     * @param bool $useBinds bind the variables of bindVariable() (query() does)
+     * @param bool $useBinds bind the variables of bindVariable() (query() does); string literals longer than
+     *                       Oracle takes are bound as CLOBs in either case (bindLongLiterals())
      * @return resource|bool the executed statement, false on an error (reported)
      */
     function executeStatement( $sql, $caller, $useBinds = true, $server = false )
@@ -633,13 +810,15 @@ class eZOracleDB extends eZDBInterface
         // request that has written nothing yet runs there while the standby is current; anything else, or a failure
         // there, runs on the primary.
         $this->LastStatementOnReplica = false;
+        // literals longer than Oracle takes (ORA-01704) are bound as CLOBs; any other statement is unchanged
+        list( $sql, $longLiterals ) = self::bindLongLiterals( $sql );
         if ( $this->UseSlaveServer )
         {
             $replicaSql = self::rewriteEmptyStringComparisons( $this->quoteReservedColumnNames( $sql ) );
             $replica = $this->replicaConnectionFor( $replicaSql, $server );
             if ( $replica )
             {
-                $statement = $this->replicaExecute( $replica, $replicaSql, $useBinds );
+                $statement = $this->replicaExecute( $replica, $replicaSql, $useBinds, $longLiterals );
                 if ( $statement )
                 {
                     $this->LastStatementOnReplica = true;
@@ -675,6 +854,11 @@ class eZOracleDB extends eZDBInterface
             foreach ( $useBinds ? $this->BindVariableArray : array() as $key => $bindVar )
             {
                 oci_bind_by_name( $statement, $bindVar['dbname'], $this->BindVariableArray[$key]['value'], -1 );
+            }
+            if ( $longLiterals && !$this->bindLiteralLobs( $this->DBConnection, $statement, $longLiterals ) )
+            {
+                @oci_free_statement( $statement );
+                return false;
             }
             if ( $isRead && $this->Prefetch > 0 )
             {
@@ -2107,6 +2291,7 @@ class eZOracleDB extends eZDBInterface
 
     function close()
     {
+        $this->freeLiteralLobs();
         if ( $this->ReplicaConnection )
         {
             @oci_close( $this->ReplicaConnection );
@@ -2614,9 +2799,10 @@ class eZOracleDB extends eZDBInterface
      * @param resource $replica
      * @param string $sql
      * @param bool $useBinds
+     * @param array $longLiterals the long literals of the statement, bound as CLOBs (bindLongLiterals())
      * @return resource|false
      */
-    protected function replicaExecute( $replica, $sql, $useBinds )
+    protected function replicaExecute( $replica, $sql, $useBinds, array $longLiterals = array() )
     {
         $statement = @oci_parse( $replica, $sql );
         if ( !$statement )
@@ -2627,6 +2813,12 @@ class eZOracleDB extends eZDBInterface
         foreach ( $useBinds ? $this->BindVariableArray : array() as $key => $bindVar )
         {
             oci_bind_by_name( $statement, $bindVar['dbname'], $this->BindVariableArray[$key]['value'], -1 );
+        }
+        if ( $longLiterals && !$this->bindLiteralLobs( $replica, $statement, $longLiterals ) )
+        {
+            @oci_free_statement( $statement );
+            $this->replicaFailed( oci_error( $replica ) );
+            return false;
         }
         if ( $this->Prefetch > 0 )
             oci_set_prefetch( $statement, $this->Prefetch );
@@ -2767,6 +2959,10 @@ class eZOracleDB extends eZDBInterface
     public $LobPrefetch = 0;
     /// largest LOB prefetch size that reads CLOBs whole (oci8 3.4.1, Oracle client 23.26)
     const LOB_PREFETCH_MAX = 2000;
+    /// the longest string literal Oracle takes, in bytes (ORA-01704); longer ones are bound (bindLongLiterals())
+    const MAX_LITERAL_BYTES = 4000;
+    /// the temporary CLOBs bound for the long literals of the last statement
+    protected $LiteralLobs = array();
     public $CursorSharing = 'EXACT';
     /// ezoracle.ini [TraceSettings] and what was sent last
     public $TraceClientIdentifier = '';
