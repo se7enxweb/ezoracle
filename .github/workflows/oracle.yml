@@ -1,0 +1,93 @@
+# The driver against Oracle Database Free (23ai): this checkout as extension/ezoracle of the Exponential kernel's
+# main branch, its DB-less tests and the live tests, which fail here instead of skipping.
+name: Oracle
+
+on:
+  push:
+    branches: [main, master]
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+env:
+  COMPOSER_ROOT_VERSION: dev-main
+  CI_COMPOSER_FILE: composer.ci-oracle.json
+
+jobs:
+  oracle:
+    name: Oracle Free 23, PHP 8.3
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+
+    services:
+      oracle:
+        image: gvenzl/oracle-free:23-slim-faststart
+        env:
+          ORACLE_PASSWORD: ci-oracle-system
+          APP_USER: ezoracletest
+          APP_USER_PASSWORD: ci-ezoracletest
+        ports:
+          - 1521:1521
+        options: >-
+          --health-cmd healthcheck.sh
+          --health-interval=10s
+          --health-timeout=5s
+          --health-retries=30
+
+    steps:
+      - name: Check out the kernel (the host)
+        uses: actions/checkout@v4
+        with:
+          repository: se7enxweb/exponential
+          ref: main
+
+      - name: Setup PHP
+        uses: shivammathur/setup-php@v2
+        with:
+          php-version: '8.3'
+          extensions: dom, libxml, mbstring, pcre, json, iconv, reflection, session, spl, simplexml, gd, intl, xsl, curl, zlib, zip, oci8
+          ini-values: memory_limit=1G
+          coverage: none
+          tools: composer:v2
+
+      - name: Install the kernel's dependencies
+        run: |
+          cp composer.json "${CI_COMPOSER_FILE}"
+          # PHP 8.3: PHPUnit 11.5 (Composer would pick PHPUnit 13, which needs 8.4)
+          COMPOSER="${CI_COMPOSER_FILE}" composer require --dev --no-update --no-interaction "phpunit/phpunit:^11.5"
+          for attempt in 1 2 3; do
+            COMPOSER="${CI_COMPOSER_FILE}" composer update --with-all-dependencies --prefer-dist --no-progress --no-interaction --ignore-platform-req=php && break
+            [ "$attempt" = 3 ] && exit 1
+            echo "::warning::composer update failed (attempt $attempt of 3)"
+            sleep $((attempt * 15))
+          done
+          test -x vendor/bin/phpunit
+
+      - name: Check out this package
+        uses: actions/checkout@v4
+        with:
+          path: ezoracle-checkout
+
+      - name: This package as extension/ezoracle
+        run: |
+          rm -rf extension/ezoracle
+          mv ezoracle-checkout extension/ezoracle
+          php bin/php/ezpgenerateautoloads.php -s -e
+
+      - name: DB-less tests
+        run: |
+          for t in extension/ezoracle/tests/eZOracleLongLiteralTest.php extension/ezoracle/tests/eZOracleClobAndReservedWordsTest.php \
+                   extension/ezoracle/tests/eZOracleEmptyStringComparisonTest.php; do
+            php vendor/bin/phpunit --colors=always --bootstrap tests/bootstrap.php "$t"
+          done
+
+      - name: Live tests
+        env:
+          EXP_TEST_ORACLE_USER: ezoracletest
+          EXP_TEST_ORACLE_PASSWORD: ci-ezoracletest
+          EXP_TEST_ORACLE_CONNECT: 127.0.0.1:1521/FREEPDB1
+        run: |
+          php vendor/bin/phpunit --colors=always --fail-on-skipped --bootstrap tests/bootstrap.php \
+            extension/ezoracle/tests/eZOracleLongLiteralLiveTest.php
