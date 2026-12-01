@@ -9,6 +9,12 @@ on:
 permissions:
   contents: read
 
+# One group per branch, pull request or tag: a newer push cancels the run it supersedes. A release tag and a
+# scheduled run are never cancelled.
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: ${{ github.event_name != 'schedule' && !startsWith(github.ref, 'refs/tags/') }}
+
 jobs:
   extension:
     uses: se7enxweb/.github/.github/workflows/extension-ci.yml@main

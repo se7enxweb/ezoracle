@@ -15,6 +15,12 @@ env:
   COMPOSER_ROOT_VERSION: dev-main
   CI_COMPOSER_FILE: composer.ci-oracle.json
 
+# One group per branch, pull request or tag: a newer push cancels the run it supersedes. A release tag and a
+# scheduled run are never cancelled.
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: ${{ github.event_name != 'schedule' && !startsWith(github.ref, 'refs/tags/') }}
+
 jobs:
   oracle:
     name: Oracle Free 23, PHP 8.3
