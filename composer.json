@@ -1,7 +1,7 @@
 {
     "name": "se7enxweb/ezoracle",
     "description": "Oracle database driver for Exponential CMS (PHP 8, oci8)",
-    "type": "ezpublish-legacy-extension",
+    "type": "exponential-extension",
     "license": "GPL-2.0-or-later",
     "authors": [
         {
@@ -15,9 +15,10 @@
     ],
     "minimum-stability": "dev",
     "require": {
-        "se7enxweb/exponential-legacy-installer": "*"
+        "se7enxweb/exponential-legacy-installer": "^2.2.6"
     },
     "extra": {
+        "exponential-extension-name": "ezoracle",
         "ezpublish-legacy-extension-name": "ezoracle"
     }
 }
