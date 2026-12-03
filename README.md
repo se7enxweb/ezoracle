@@ -94,3 +94,5 @@ that loads oci8, leave out the php.ini and load what PHPUnit needs:
 ## Troubleshooting
 
 Read the [FAQ](FAQ) first. Problems and questions: https://github.com/se7enxweb/ezoracle/issues
+
+**Official status:** Officially Supported for Exponential 6.

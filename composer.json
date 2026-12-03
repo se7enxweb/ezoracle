@@ -18,6 +18,7 @@
         "se7enxweb/exponential-legacy-installer": "^2.2.6"
     },
     "extra": {
+        "exponential": { "status": "supported" },
         "exponential-extension-name": "ezoracle",
         "ezpublish-legacy-extension-name": "ezoracle"
     }
