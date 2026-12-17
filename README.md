@@ -22,7 +22,7 @@ is in the LICENSE file.
 
 - **Exponential** 6.0.15 or later. Earlier versions do not offer Oracle in the
   setup and installer.
-- **PHP** 8.0 to 8.5 with the **oci8** extension (PECL oci8 3.4 for PHP 8.4/8.5,
+- **PHP** 8.0 to 8.6 with the **oci8** extension (PECL oci8 3.4 for PHP 8.4/8.5,
   3.2 for 8.1-8.3), built against an Oracle client (the Instant Client is enough).
 - **Oracle Database** 19c or later. Tested with Oracle AI Database 26ai Free
   (23.26). From 12.1 on the driver uses STANDARD_HASH and OFFSET/FETCH.
