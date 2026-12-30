@@ -53,7 +53,7 @@ jobs:
         uses: shivammathur/setup-php@v2
         with:
           php-version: '8.3'
-          extensions: dom, libxml, mbstring, pcre, json, iconv, reflection, session, spl, simplexml, gd, intl, xsl, curl, zlib, zip, oci8
+          extensions: dom, libxml, mbstring, pcre, json, iconv, reflection, session, spl, simplexml, gd, intl, xsl, curl, zlib, zip, oci8, pcntl, posix
           ini-values: memory_limit=1G
           coverage: none
           tools: composer:v2
@@ -95,5 +95,6 @@ jobs:
           EXP_TEST_ORACLE_PASSWORD: ci-ezoracletest
           EXP_TEST_ORACLE_CONNECT: 127.0.0.1:1521/FREEPDB1
         run: |
-          php vendor/bin/phpunit --colors=always --fail-on-skipped --bootstrap tests/bootstrap.php \
-            extension/ezoracle/tests/eZOracleLongLiteralLiveTest.php
+          for t in extension/ezoracle/tests/eZOracleLongLiteralLiveTest.php extension/ezoracle/tests/eZOracleWarmupForkLiveTest.php; do
+            php vendor/bin/phpunit --colors=always --fail-on-skipped --bootstrap tests/bootstrap.php "$t"
+          done
