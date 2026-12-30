@@ -133,6 +133,10 @@ class eZOracleDB extends eZDBInterface
         $persistent = $get( 'ConnectionSettings', 'Persistent', 'inherit' );
         if ( $persistent !== 'inherit' )
             $this->Persistent = $enabled( $persistent );
+        // A persistent session stays open in the process when it is closed. Velocity forks its workers after the
+        // warm-up, and every one of them would get that same session.
+        if ( !empty( $GLOBALS['expVelocityWarmup'] ) )
+            $this->Persistent = false;
         $this->DRCP = $enabled( $get( 'ConnectionSettings', 'DRCP', 'disabled' ) );
         $this->ConnectionClass = trim( (string)$get( 'ConnectionSettings', 'ConnectionClass', '' ) );
         $this->TnsAdmin = trim( (string)$get( 'ConnectionSettings', 'TnsAdmin', '' ) );
